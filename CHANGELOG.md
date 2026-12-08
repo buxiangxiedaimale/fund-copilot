@@ -3,9 +3,19 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/).
 
-## [Unreleased] — 规划中
+## [Unreleased]
 
-- 主动基金经理任职期业绩切分（经理更换后历史业绩失真的校正）
+### Added
+- 主动基金补基金经理与同类比较：东财 F10 历任经理表解析、现任团队与任职年限、“当前团队任内收益”（从现任团队最后一位经理任职日起算，团队不足 1 年只报区间收益、不做年化）、近一年团队变更提示、近 3 月同类排名分位、最新前十大重仓股。主动型 QDII 同样纳入，指数型 QDII 不加载这些扩展。
+- 债基专项评估：2022-11-01 至 2022-12-31 债灾窗口收益与最大回撤、近 5 年最差 3/6 个月、资产配置与债券杠杆、债券明细按利率债/信用债/资本债/转债/同业存单分类、披露覆盖率，以及基金日收益对 10 年国债收益率日变化的回归久期估计。
+- 评分方法：类别内百分位改为中位数/MAD 稳健 z-score（裁剪 ±3，组内少于 8 只回退百分位）；普通池加入近 5 年年化；全债池使用独立权重，债灾回撤与最差 6 个月合计 42%，收益权重降至 8%。
+- 持仓复核脚本 `scripts/portfolio.py`：读取本地 CSV，穿透股票/债券/现金/其他、汇总前十大重仓股与两两重叠、按当前权重复看组合收益/回撤/波动/夏普、加权持续费、按买入日期估算赎回费、目标配置差距与风险提示。
+- 纯计算模块 `scripts/analytics.py` 及离线测试 `tests/test_analytics.py`、`tests/test_scoring.py`、`tests/test_portfolio.py`。
+
+### Fixed
+- 适配 AKShare 1.20.70 将开放式基金日行情接口改名为 `fund_open_nav_em`，旧接口不存在时自动回退，避免整张基金池加载失败。
+
+### Planned
 - 多窗口稳健性排名（3年/5年窗口排名并列，识别单窗口幸运儿）
 - HTML 可视化报告（净值曲线、回撤水下图）
 

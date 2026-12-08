@@ -5,5 +5,7 @@ __pycache__/
 *.pyc
 .DS_Store
 watchlist.csv
+holdings*.csv
+!examples/holdings.example.csv
 cache/*
 !cache/.gitkeep

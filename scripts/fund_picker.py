@@ -13,11 +13,13 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import numpy as np
 import pandas as pd
+import requests
 import yaml
 
 try:
@@ -35,6 +37,21 @@ from metrics import (
     dca_period_stats,
     holding_period_stats,
     suggest_holding_years,
+)
+from analytics import (
+    ROBUST_Z_MIN_OBS,
+    bond_nav_stats,
+    bond_stress_stats,
+    estimate_rate_duration,
+    manager_tenure_stats,
+    parse_asset_allocation,
+    parse_manager_history,
+    parse_stock_holdings,
+    peer_rank_stats,
+    percentile_score,
+    robust_z_score,
+    summarize_bond_holdings,
+    worst_rolling_return,
 )
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -88,6 +105,13 @@ VALUATION_SYMBOLS = {"沪深300", "上证50", "中证500", "中证1000", "中证
 # Weekly-return correlation above this among displayed picks triggers a
 # redundancy warning (same trade wearing different names).
 CORRELATION_WARN_THRESHOLD = 0.85
+
+# Enrichment cadence: manager teams and quarterly holdings change slowly, peer
+# ranks and bond yields are refreshed more often but not every run.
+MANAGER_CACHE_HOURS = 168
+PEER_CACHE_HOURS = 24
+HOLDINGS_CACHE_HOURS = 168
+BOND_YIELD_CACHE_HOURS = 24
 
 DISCLAIMER_TEXT = (
     "本报告由开源工具对公开历史数据做确定性计算生成，仅供学习研究参考，不构成投资建议、"
@@ -166,6 +190,16 @@ class CandidateResult:
     year_returns: list[dict[str, Any]] | None = None
     fee_schedule: dict[str, Any] | None = None
     valuation: dict[str, Any] | None = None
+    manager_history: dict[str, Any] | None = None
+    manager_tenure: dict[str, Any] | None = None
+    peer_rank: dict[str, Any] | None = None
+    asset_allocation: dict[str, Any] | None = None
+    bond_holdings: dict[str, Any] | None = None
+    stock_holdings: list[dict[str, Any]] | None = None
+    bond_stats: dict[str, Any] | None = None
+    data_notes: list[str] | None = None
+    # raw daily NAV for analytical follow-ups; never serialized
+    nav_frame: pd.DataFrame | None = field(default=None, compare=False, repr=False)
 
     def as_dict(self) -> dict[str, Any]:
         payload = {
@@ -194,6 +228,14 @@ class CandidateResult:
             "year_returns": self.year_returns or [],
             "fee_schedule": self.fee_schedule,
             "valuation": self.valuation,
+            "manager_history": self.manager_history,
+            "manager_tenure": self.manager_tenure,
+            "peer_rank": self.peer_rank,
+            "asset_allocation": self.asset_allocation,
+            "bond_holdings": self.bond_holdings,
+            "stock_holdings": self.stock_holdings or [],
+            "bond_stats": self.bond_stats,
+            "data_notes": self.data_notes or [],
         }
         payload.update(self.holding_stats or {})
         payload.update(self.metrics.to_dict())
@@ -298,6 +340,15 @@ def retry_call(fn: Callable[[], pd.DataFrame], *, attempts: int = 3, base_delay:
     raise last_error
 
 
+def _open_fund_daily() -> pd.DataFrame:
+    """AKShare removed fund_open_fund_daily_em in 1.20.x; fund_open_nav_em
+    exposes the same purchase-status and fee columns under a new name."""
+    old = getattr(ak, "fund_open_fund_daily_em", None)
+    if callable(old):
+        return old()
+    return ak.fund_open_nav_em()
+
+
 def load_universe(ttl_hours: float) -> pd.DataFrame:
     rankings = cached_frame(
         "fund_open_fund_rank_all",
@@ -312,7 +363,7 @@ def load_universe(ttl_hours: float) -> pd.DataFrame:
     daily = cached_frame(
         "fund_open_fund_daily",
         min(ttl_hours, 4),
-        lambda: retry_call(ak.fund_open_fund_daily_em),
+        lambda: retry_call(_open_fund_daily),
     )
 
     for frame in (rankings, names, daily):
@@ -552,6 +603,119 @@ def load_fee_schedule(code: str, ttl_hours: float) -> dict[str, Any] | None:
             lambda: retry_call(lambda: ak.fund_individual_detail_info_xq(symbol=code), attempts=2),
         )
         return parse_fee_schedule(raw)
+    except Exception:
+        return None
+
+
+F10_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    ),
+    "Referer": "https://fundf10.eastmoney.com/",
+}
+
+
+def _fetch_manager_table(code: str) -> pd.DataFrame:
+    response = requests.get(
+        f"https://fundf10.eastmoney.com/jjjl_{code}.html",
+        headers=F10_HEADERS,
+        timeout=20,
+    )
+    response.raise_for_status()
+    tables = pd.read_html(StringIO(response.text))
+    for table in tables:
+        columns = [str(column) for column in table.columns]
+        if any("起始期" in column for column in columns) and any("基金经理" in column for column in columns):
+            return table
+    raise ValueError(f"F10 manager table not found for {code}")
+
+
+def load_manager_history(code: str, ttl_hours: float) -> dict[str, Any] | None:
+    try:
+        raw = cached_frame(
+            f"manager_{code}",
+            max(ttl_hours, MANAGER_CACHE_HOURS),
+            lambda: retry_call(lambda: _fetch_manager_table(code), attempts=2),
+        )
+    except Exception:
+        return None
+    return parse_manager_history(raw)
+
+
+def load_peer_rank(code: str, ttl_hours: float) -> dict[str, Any] | None:
+    try:
+        raw = cached_frame(
+            f"peer_{code}",
+            max(ttl_hours, PEER_CACHE_HOURS),
+            lambda: retry_call(
+                lambda: ak.fund_open_fund_info_em(symbol=code, indicator="同类排名百分比"),
+                attempts=2,
+            ),
+        )
+    except Exception:
+        return None
+    return peer_rank_stats(raw)
+
+
+def load_asset_allocation(code: str, ttl_hours: float) -> dict[str, Any] | None:
+    try:
+        raw = cached_frame(
+            f"asset_{code}",
+            max(ttl_hours, HOLDINGS_CACHE_HOURS),
+            lambda: retry_call(lambda: ak.fund_individual_detail_hold_xq(symbol=code), attempts=2),
+        )
+    except Exception:
+        return None
+    return parse_asset_allocation(raw)
+
+
+def _portfolio_year_frames(
+    code: str,
+    *,
+    kind: str,
+    loader: Callable[[str], pd.DataFrame],
+) -> pd.DataFrame:
+    this_year = datetime.now().year
+    for year in (this_year, this_year - 1):
+        try:
+            frame = cached_frame(
+                f"{kind}_{code}_{year}",
+                HOLDINGS_CACHE_HOURS,
+                lambda y=year: retry_call(lambda: loader(y), attempts=2),
+            )
+        except Exception:
+            continue
+        if isinstance(frame, pd.DataFrame) and not frame.empty:
+            return frame
+    return pd.DataFrame()
+
+
+def load_stock_holdings(code: str, ttl_hours: float) -> list[dict[str, Any]]:
+    raw = _portfolio_year_frames(
+        code,
+        kind="stockhold",
+        loader=lambda year: ak.fund_portfolio_hold_em(symbol=code, date=str(year)),
+    )
+    return parse_stock_holdings(raw)
+
+
+def load_bond_holdings(code: str, ttl_hours: float) -> dict[str, Any] | None:
+    raw = _portfolio_year_frames(
+        code,
+        kind="bondhold",
+        loader=lambda year: ak.fund_portfolio_bond_hold_em(symbol=code, date=str(year)),
+    )
+    return summarize_bond_holdings(raw)
+
+
+def load_cn_bond_yield(ttl_hours: float) -> pd.DataFrame | None:
+    try:
+        return cached_frame(
+            "cn_bond_yield_10y",
+            max(ttl_hours, BOND_YIELD_CACHE_HOURS),
+            lambda: retry_call(ak.bond_zh_us_yield_em, attempts=2),
+        )
     except Exception:
         return None
 
@@ -823,21 +987,6 @@ def filter_universe(
     return result.reset_index(drop=True)
 
 
-def percentile_score(series: pd.Series, *, higher_is_better: bool = True, na_fill: float | None = 0.25) -> pd.Series:
-    """Percentile-rank a metric; NaN rows get na_fill (None = mean of observed ranks)."""
-    values = pd.to_numeric(series, errors="coerce")
-    if values.notna().sum() <= 1:
-        return pd.Series(0.5, index=series.index)
-    ranked = values.rank(pct=True, method="average")
-    if not higher_is_better:
-        ranked = 1.0 - ranked + (1.0 / max(values.notna().sum(), 1))
-    if na_fill is None:
-        # Ranks span [1/n, 1], so a constant 0.5 is bottom-of-range in small
-        # pools; the observed mean is the genuinely neutral fill.
-        na_fill = float(ranked.mean()) if ranked.notna().any() else 0.5
-    return ranked.fillna(na_fill).clip(0.0, 1.0)
-
-
 def add_preliminary_scores(frame: pd.DataFrame, risk: str) -> pd.DataFrame:
     result = frame.copy()
     weights_by_risk = {
@@ -940,6 +1089,7 @@ def load_adjusted_nav(code: str, ttl_hours: float) -> tuple[pd.DataFrame, str]:
 def evaluate_candidate(row: pd.Series, *, evaluation_years: int, risk_free_rate: float, ttl_hours: float) -> CandidateResult:
     code = normalize_code(row["基金代码"])
     nav, nav_source = load_adjusted_nav(code, ttl_hours)
+    bucket = str(row.get("bucket", "other"))
     metrics = compute_metrics(
         nav,
         evaluation_years=evaluation_years,
@@ -953,7 +1103,7 @@ def evaluate_candidate(row: pd.Series, *, evaluation_years: int, risk_free_rate:
         code=code,
         name=str(row.get("基金简称", "")),
         fund_type=str(row.get("基金类型", "")),
-        bucket=str(row.get("bucket", "other")),
+        bucket=bucket,
         purchase_status=str(row.get("申购状态", "") or ""),
         redemption_status=str(row.get("赎回状态", "") or ""),
         displayed_fee=parse_fee(row.get("手续费")),
@@ -964,7 +1114,56 @@ def evaluate_candidate(row: pd.Series, *, evaluation_years: int, risk_free_rate:
         suggested_hold=suggest_holding_years(holding),
         nav_weekly=nav_weekly,
         year_returns=calendar_year_returns(nav),
+        bond_stats=bond_nav_stats(nav) if bucket == "bond" else None,
+        nav_frame=nav,
     )
+
+
+def scoring_weights(risk: str, *, bond_pool: bool = False) -> dict[str, float]:
+    """Declared prior weights; never fitted to historical returns."""
+    if bond_pool:
+        return {
+            "bond_stress_drawdown": 0.24,
+            "bond_worst_6m": 0.18,
+            "max_drawdown": 0.18,
+            "volatility": 0.12,
+            "sharpe": 0.12,
+            "annualized_return": 0.08,
+            "ongoing_fee": 0.08,
+        }
+    weights_by_risk = {
+        "low": {
+            "annualized_return": 0.10,
+            "return_5y": 0.05,
+            "sharpe": 0.12,
+            "max_drawdown": 0.26,
+            "volatility": 0.17,
+            "positive_month_ratio": 0.14,
+            "current_drawdown": 0.05,
+            "ongoing_fee": 0.11,
+        },
+        "medium": {
+            "annualized_return": 0.24,
+            "return_5y": 0.08,
+            "sharpe": 0.16,
+            "max_drawdown": 0.19,
+            "volatility": 0.08,
+            "positive_month_ratio": 0.09,
+            "current_drawdown": 0.05,
+            "ongoing_fee": 0.11,
+        },
+        "high": {
+            "annualized_return": 0.32,
+            "return_5y": 0.10,
+            "sharpe": 0.16,
+            "max_drawdown": 0.11,
+            "volatility": 0.05,
+            "positive_month_ratio": 0.09,
+            "current_drawdown": 0.06,
+            "ongoing_fee": 0.11,
+        },
+    }
+    return weights_by_risk.get(risk, weights_by_risk["medium"])
 
 
 def final_score(
@@ -983,60 +1182,44 @@ def final_score(
     # reason — preselection already consumed it. Ongoing cost (管理费+托管费)
     # replaces the near-uniform displayed front-load fee: it is the factor that
     # actually differentiates funds tracking the same index.
+    bond_pool = all(item.bucket == "bond" for item in results)
     frame = pd.DataFrame(
         {
             "annualized_return": [r.metrics.annualized_return for r in results],
+            "return_5y": [r.metrics.return_5y for r in results],
             "sharpe": [r.metrics.sharpe for r in results],
             "max_drawdown": [r.metrics.max_drawdown for r in results],
             "volatility": [r.metrics.volatility for r in results],
             "positive_month_ratio": [r.metrics.positive_month_ratio for r in results],
             "current_drawdown": [r.metrics.current_drawdown for r in results],
             "ongoing_fee": [r.ongoing_fee for r in results],
+            "bond_stress_drawdown": [
+                ((r.bond_stats or {}).get("stress") or {}).get("max_drawdown") for r in results
+            ],
+            "bond_worst_6m": [(r.bond_stats or {}).get("worst_6m") for r in results],
         }
     )
     # These weights are declared priors, NOT parameters fitted to history: with
     # ~30 funds and overlapping return windows, tuning them on past performance
     # is guaranteed overfitting. PRs that "optimize the weights on backtests"
     # will be rejected; see README 评分口径.
-    weights_by_risk = {
-        "low": {
-            "annualized_return": 0.12,
-            "sharpe": 0.12,
-            "max_drawdown": 0.28,
-            "volatility": 0.18,
-            "positive_month_ratio": 0.15,
-            "current_drawdown": 0.05,
-            "ongoing_fee": 0.10,
-        },
-        "medium": {
-            "annualized_return": 0.28,
-            "sharpe": 0.17,
-            "max_drawdown": 0.20,
-            "volatility": 0.08,
-            "positive_month_ratio": 0.10,
-            "current_drawdown": 0.05,
-            "ongoing_fee": 0.12,
-        },
-        "high": {
-            "annualized_return": 0.38,
-            "sharpe": 0.17,
-            "max_drawdown": 0.12,
-            "volatility": 0.05,
-            "positive_month_ratio": 0.10,
-            "current_drawdown": 0.06,
-            "ongoing_fee": 0.12,
-        },
+    weights = scoring_weights(risk, bond_pool=bond_pool)
+    lower_better = {
+        "max_drawdown",
+        "volatility",
+        "current_drawdown",
+        "ongoing_fee",
+        "bond_stress_drawdown",
     }
-    weights = weights_by_risk.get(risk, weights_by_risk["medium"])
-    lower_better = {"max_drawdown", "volatility", "current_drawdown", "ongoing_fee"}
     score = pd.Series(0.0, index=frame.index)
     for col, weight in weights.items():
         values = frame[col]
-        if col in {"max_drawdown", "current_drawdown"}:
+        if col in {"max_drawdown", "current_drawdown", "bond_stress_drawdown"}:
             values = values.abs()
-        # Missing ongoing fee (enrich failure) should stay neutral, not punitive.
-        na_fill = None if col == "ongoing_fee" else 0.25
-        score += percentile_score(values, higher_is_better=(col not in lower_better), na_fill=na_fill) * weight
+        # Missing fee / 5-year / stress evidence should stay neutral, not punitive.
+        na_fill = 0.25 if col == "positive_month_ratio" else None
+        scores = robust_z_score(values, higher_is_better=(col not in lower_better), na_fill=na_fill)
+        score += scores * weight
     for index, result in enumerate(results):
         result.final_score = round(float(score.iloc[index] * 100), 2)
         result.risk_flags = build_risk_flags(
@@ -1115,6 +1298,26 @@ def build_risk_flags(
             flags.append(f"C类销售服务费 {service:.2f}%/年，长期持有需与A类费用对比")
         else:
             flags.append("C类份额长期持有可能产生较高销售服务费，需与A类比较")
+    if result.manager_history and result.manager_history.get("recent_change"):
+        flags.append(
+            f"最近一年基金经理团队有变更（当前团队自 {result.manager_history.get('team_start')} 起）"
+        )
+    if result.peer_rank:
+        latest = result.peer_rank.get("latest")
+        if latest is not None and np.isfinite(latest) and latest >= 70:
+            flags.append(f"同类近3月排名分位 {latest:.0f}%，处于同类后 30%")
+    if result.bucket == "bond":
+        stress = (result.bond_stats or {}).get("stress")
+        if stress and stress.get("max_drawdown") is not None:
+            if stress["max_drawdown"] < -0.02:
+                flags.append(f"2022年债灾窗口最大回撤 {stress['max_drawdown']:.1%}，对债市流动性冲击较敏感")
+        allocation = result.asset_allocation or {}
+        bond_weight = allocation.get("bond")
+        if bond_weight is not None and np.isfinite(bond_weight) and bond_weight > 110:
+            flags.append(f"债券仓位约 {bond_weight:.0f}%，使用杠杆放大久期与信用风险")
+        duration = (result.bond_stats or {}).get("duration")
+        if duration and duration.get("duration_years") is not None and duration["duration_years"] >= 6:
+            flags.append(f"回归估算久期约 {duration['duration_years']:.1f} 年，利率上行时净值波动较大")
     return flags
 
 
@@ -1129,25 +1332,83 @@ def parse_basic_info(raw: pd.DataFrame) -> dict[str, str]:
     }
 
 
-def enrich_result(result: CandidateResult, ttl_hours: float) -> None:
+def load_basic_info(code: str, ttl_hours: float) -> dict[str, str]:
     try:
         raw = cached_frame(
-            f"basic_{result.code}",
+            f"basic_{code}",
             max(ttl_hours, 24),
-            lambda: retry_call(lambda: ak.fund_info_ths(symbol=result.code), attempts=2),
+            lambda: retry_call(lambda: ak.fund_info_ths(symbol=code), attempts=2),
         )
-        info = parse_basic_info(raw)
     except Exception:
-        return
-    result.manager = info.get("基金经理", "")
-    result.inception_date = info.get("成立日期", "")
-    result.management_fee = info.get("管理费", "")
-    result.custody_fee = info.get("托管费", "")
-    result.share_size = info.get("份额规模", "")
+        return {}
+    return parse_basic_info(raw)
+
+
+def is_active_equity(result: CandidateResult) -> bool:
+    """Active equity funds include actively managed QDII; index QDII is excluded."""
+    if result.bucket == "active":
+        return "股票" in result.fund_type or "混合" in result.fund_type
+    if result.bucket != "qdii":
+        return False
+    text = f"{result.name} {result.fund_type}".upper()
+    if "指数" in text or "ETF" in text or "联接" in text:
+        return False
+    return "股票" in result.fund_type or "混合" in result.fund_type
+
+
+def enrich_result(
+    result: CandidateResult,
+    ttl_hours: float,
+    *,
+    bond_yield_frame: pd.DataFrame | None = None,
+) -> None:
+    notes: list[str] = []
+    info = load_basic_info(result.code, ttl_hours)
+    if not info:
+        notes.append("同花顺基础信息获取失败（费率/规模缺）")
+
+    if info:
+        result.manager = info.get("基金经理", "")
+        result.inception_date = info.get("成立日期", "")
+        result.management_fee = info.get("管理费", "")
+        result.custody_fee = info.get("托管费", "")
+        result.share_size = info.get("份额规模", "")
     fee_parts = [parse_fee(result.management_fee), parse_fee(result.custody_fee)]
     known = [part for part in fee_parts if part is not None]
     result.ongoing_fee = float(sum(known)) if known else None
     result.share_size_yi = parse_share_size_yi(result.share_size)
+
+    if is_active_equity(result):
+        result.manager_history = load_manager_history(result.code, ttl_hours)
+        if result.manager_history:
+            names = str(result.manager_history.get("names", "")).replace(" ", "、")
+            if names:
+                result.manager = names
+            result.manager_tenure = manager_tenure_stats(result.nav_frame, result.manager_history)
+        else:
+            notes.append("基金经理任职表获取失败")
+
+        result.peer_rank = load_peer_rank(result.code, ttl_hours)
+        if not result.peer_rank:
+            notes.append("同类排名数据获取失败")
+
+        result.stock_holdings = load_stock_holdings(result.code, ttl_hours)
+        if not result.stock_holdings:
+            notes.append("股票重仓数据获取失败或该基金未披露")
+
+    if result.bucket == "bond":
+        result.asset_allocation = load_asset_allocation(result.code, ttl_hours)
+        if not result.asset_allocation:
+            notes.append("资产配置数据获取失败")
+        result.bond_holdings = load_bond_holdings(result.code, ttl_hours)
+        if not result.bond_holdings:
+            notes.append("债券持仓明细获取失败或该基金未披露")
+        duration = estimate_rate_duration(result.nav_frame, bond_yield_frame) if bond_yield_frame is not None else None
+        if result.bond_stats is not None:
+            result.bond_stats["duration"] = duration
+
+    if notes:
+        result.data_notes = notes
 
 
 def pct(value: float | None) -> str:
@@ -1178,6 +1439,122 @@ def result_reason(result: CandidateResult) -> str:
         f"正收益月份{pct(m.positive_month_ratio)}",
     ]
     return "；".join(parts)
+
+
+def manager_detail_lines(item: CandidateResult) -> list[str]:
+    history = item.manager_history
+    if not history:
+        return []
+    names = str(history.get("names", "")).replace(" ", "、")
+    parts = [f"现任经理 {names}"]
+    parts.append(f"最早任职自 {history.get('tenure_start')}（约 {history.get('tenure_years', 0):.1f} 年）")
+    if history.get("manager_count", 1) > 1:
+        parts.append(
+            f"当前团队组合自 {history.get('team_start')}（约 {history.get('team_years', 0):.1f} 年）"
+        )
+    if history.get("recent_change"):
+        parts.append("最近一年发生过经理团队变更")
+    text = "；".join(parts)
+    previous = history.get("previous_manager")
+    if previous:
+        text += f"。上一任：{previous}（至 {history.get('previous_end') or '—'}）"
+    tenure = item.manager_tenure
+    if tenure:
+        if tenure.get("sufficient"):
+            text += (
+                f"。当前团队任内收益 {tenure['total_return']:+.1%}，"
+                f"年化 {tenure['annualized']:+.1%}（{tenure['observations']} 个净值点）"
+            )
+        else:
+            text += f"。当前团队任内仅 {tenure.get('observations', 0)} 个净值点，样本不足，不做年化"
+    return ["- " + text + "。"]
+
+
+def peer_detail_lines(item: CandidateResult) -> list[str]:
+    peer = item.peer_rank
+    if not peer:
+        return []
+    latest = peer.get("latest")
+    average = peer.get("average_1y")
+    share = peer.get("top_half_share_1y")
+    if latest is None:
+        return []
+    position = f"同类前 {latest:.0f}%" if latest <= 50 else f"同类后 {100 - latest:.0f}%"
+    text = f"- 同类比较（东财近3月收益排名分位，数值越小越好）：最新 {latest:.1f}（{position}）"
+    if average is not None and np.isfinite(average):
+        text += f"，近1年均值 {average:.1f}"
+    if share is not None and np.isfinite(share):
+        text += f"，近1年 {share:.0%} 的交易日进入同类前 50%"
+    if peer.get("observations"):
+        text += f"（{peer['observations']} 个交易日）"
+    return [text + "。"]
+
+
+def bond_detail_lines(item: CandidateResult) -> list[str]:
+    if item.bucket != "bond":
+        return []
+    lines: list[str] = []
+    stats = item.bond_stats or {}
+    stress = stats.get("stress")
+    stress_parts: list[str] = []
+    if stress:
+        stress_parts.append(
+            f"2022-11-01→2022-12-31 收益 {pct(stress.get('return'))}，"
+            f"区间最大回撤 {pct(stress.get('max_drawdown'))}"
+        )
+    else:
+        stress_parts.append("无完整 2022-11 至 2022-12 数据（成立较晚或净值缺失）")
+    if stats.get("worst_6m") is not None:
+        stress_parts.append(f"近5年最差6个月 {pct(stats.get('worst_6m'))}")
+    if stats.get("worst_3m") is not None:
+        stress_parts.append(f"近5年最差3个月 {pct(stats.get('worst_3m'))}")
+    lines.append("- 债市压力：" + "；".join(stress_parts) + "。")
+
+    allocation = item.asset_allocation or {}
+    if allocation:
+        allocation_parts = [
+            f"债券 {allocation.get('bond', 0):.1f}%",
+            f"股票 {allocation.get('stock', 0):.1f}%",
+            f"现金 {allocation.get('cash', 0):.1f}%",
+            f"其他 {allocation.get('other', 0):.1f}%",
+        ]
+        leverage = "，债券仓位超过100%，存在杠杆" if (allocation.get("bond") or 0) > 100 else ""
+        lines.append("- 资产配置：" + "、".join(allocation_parts) + leverage + "。")
+
+    holdings = item.bond_holdings or {}
+    mix = holdings.get("mix") or {}
+    mix_parts = [f"{label} {value:.1f}%" for label, value in mix.items() if value and value >= 0.5]
+    if mix_parts:
+        quarter = f"（{holdings.get('quarter')}）" if holdings.get("quarter") else ""
+        lines.append(
+            f"- 债券持仓结构{quarter}：" + "、".join(mix_parts)
+            + f"；前5大债券合计 {holdings.get('top5_pct', 0):.1f}%，共 {holdings.get('holdings', 0)} 只。"
+        )
+        total_pct = holdings.get("total_pct")
+        bond_weight = allocation.get("bond") if allocation else None
+        if total_pct is not None:
+            coverage_parts = [f"披露债券明细合计 {total_pct:.1f}%（占净值）"]
+            if bond_weight is not None and np.isfinite(bond_weight) and bond_weight > 0:
+                coverage_parts.append(f"约为资产配置债券仓位的 {total_pct / bond_weight:.0%}")
+            lines.append(
+                "- 披露覆盖：" + "，".join(coverage_parts) + "。未披露部分不参与结构分类。"
+            )
+
+    duration = stats.get("duration")
+    if duration:
+        lines.append(
+            f"- 利率敏感度：对10年国债收益率日变化回归，估算久期约 {duration['duration_years']:.1f} 年"
+            f"（R²={duration['r2']:.2f}，样本 {duration['observations']} 天）。这是统计估计，不是基金合同久期。"
+        )
+    return lines
+
+
+def stock_holding_line(item: CandidateResult) -> str | None:
+    holdings = item.stock_holdings or []
+    if not holdings:
+        return None
+    parts = [f"{row['name']} {row['pct']:.1f}%" for row in holdings[:10]]
+    return "- 前十大重仓股（占基金净值）：" + "、".join(parts) + "。"
 
 
 def render_report(
@@ -1357,6 +1734,44 @@ def render_report(
             lines.extend(["", "## A/C 份额费用对比", ""])
             lines.extend(ac_lines)
 
+    bond_items = [item for item in top if item.bucket == "bond"]
+    if bond_items:
+        lines.extend(
+            [
+                "",
+                "## 债基专项",
+                "",
+                "| 基金代码 | 基金名称 | 2022债灾收益 | 债灾最大回撤 | 近5年最差6个月 | 估算久期 | 债券仓位 |",
+                "|---|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for item in bond_items:
+            stats = item.bond_stats or {}
+            stress = stats.get("stress") or {}
+            duration = stats.get("duration") or {}
+            allocation = item.asset_allocation or {}
+            duration_text = (
+                f"{duration['duration_years']:.1f}年" if duration.get("duration_years") is not None else "—"
+            )
+            lines.append(
+                "| {code} | {name} | {stress_ret} | {stress_dd} | {worst6} | {duration} | {bond_w} |".format(
+                    code=item.code,
+                    name=item.name.replace("|", "/"),
+                    stress_ret=pct(stress.get("return")),
+                    stress_dd=pct(stress.get("max_drawdown")),
+                    worst6=pct(stats.get("worst_6m")),
+                    duration=duration_text,
+                    bond_w=f"{allocation.get('bond', 0):.0f}%" if allocation else "—",
+                )
+            )
+        lines.extend(
+            [
+                "",
+                "> 债基评分在全债池中启用专用权重：2022债灾回撤、最差6个月、最大回撤、波动、夏普、年化与持续费。"
+                "2022-11 至 2022-12 是固定的债市压力窗口，不是根据当前排名挑出来的时段。",
+            ]
+        )
+
     lines.extend(["", "## 逐只说明", ""])
     for rank, item in enumerate(top, start=1):
         m = item.metrics
@@ -1417,12 +1832,29 @@ def render_report(
             )
         if item.manager:
             lines.append(f"- 基金经理：{item.manager}；成立日期：{item.inception_date or '—'}；份额规模：{item.share_size or '—'}。")
+        lines.extend(manager_detail_lines(item))
+        lines.extend(peer_detail_lines(item))
+        stock_line = stock_holding_line(item)
+        if stock_line:
+            lines.append(stock_line)
+        lines.extend(bond_detail_lines(item))
         if item.management_fee or item.custody_fee:
             lines.append(
                 f"- 管理费：{item.management_fee or '—'}；托管费：{item.custody_fee or '—'}；"
                 f"东财展示申购费：{item.displayed_fee if item.displayed_fee is not None else '—'}%"
                 "（第三方优惠价，支付宝折扣可能不同，以支付宝页面为准）。"
             )
+        sample_bits = []
+        for window in (5, 3, 1):
+            samples = hs.get(f"hold_{window}y_samples")
+            effective = hs.get(f"hold_{window}y_effective_n")
+            if samples and effective:
+                sample_bits.append(f"{window}年窗口 {samples} 个滚动样本，约 {effective} 段独立证据")
+                break
+        if sample_bits:
+            lines.append("- 样本口径：" + "；".join(sample_bits) + "（重叠窗口不能当独立观测）。")
+        if item.data_notes:
+            lines.append("- 数据缺口：" + "；".join(item.data_notes) + "。")
         if item.risk_flags:
             lines.append("- 风险提示：" + "；".join(item.risk_flags) + "。")
         else:
@@ -1442,7 +1874,11 @@ def render_report(
             "## 方法边界",
             "",
             "- 自动模式能筛公开公募基金，但无法读取你个人支付宝账户的实际上架范围、风险等级或专属费率。",
-            "- 主动基金的现任经理任职分段业绩没有被完整校正，因此默认策略优先宽基指数；主动基金排名只能作为初筛。",
+            "- 主动基金的经理信息来自东财 F10 历任经理表；“当前团队任内收益”从现任团队中最后一位经理的任职日起算，"
+            "更早的历史属于前任团队。同类排名使用东财近3月收益排名分位，只进入报告和风险提示，不进入评分。",
+            "- 评分先把指标做中位数/MAD稳健标准化（裁剪±3），组内少于8只时退回百分位排名；"
+            "权重是事先声明的先验，不用历史回测调参。",
+            "- 债基估计久期来自基金日收益对10年国债收益率日变化的回归，R²过低或样本不足时不显示。",
             "- 数据源可能延迟、缺失或临时失效。程序遇到缺失会跳过，不会编造结果。",
             "- “历史持有体验”“参考持有期”是对历史净值的滚动统计与类别经验下限，不构成对未来收益或保本的承诺。",
         ]
@@ -1695,12 +2131,17 @@ def main(argv: list[str] | None = None) -> int:
     if not results:
         raise SystemExit("All candidates have stale NAV data. Check data sources or use --refresh.")
 
-    print("[3/4] Enriching candidates (fees/size) and scoring risk-adjusted performance...", file=sys.stderr)
+    print("[3/4] Enriching candidates (fees/size/managers/holdings) and scoring...", file=sys.stderr)
     # Enrichment precedes scoring: ongoing fees feed the score and the size
     # floor must apply before ranking, not after. Kept sequential — akshare's
     # THS fetcher runs JS via mini-racer, which is not thread-safe.
+    bond_yield = (
+        load_cn_bond_yield(args.cache_ttl_hours)
+        if any(item.bucket == "bond" for item in results)
+        else None
+    )
     for item in results:
-        enrich_result(item, args.cache_ttl_hours)
+        enrich_result(item, args.cache_ttl_hours, bond_yield_frame=bond_yield)
 
     size_floor = float(config["defaults"].get("size_floor_yi", 0.5))
     if not explicit_mode and size_floor > 0:

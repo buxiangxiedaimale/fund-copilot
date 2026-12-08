@@ -126,6 +126,8 @@ def holding_period_stats(
         stats[f"hold_{w}y_win_rate"] = float("nan")
         stats[f"hold_{w}y_median_ann"] = float("nan")
         stats[f"hold_{w}y_worst"] = float("nan")
+        stats[f"hold_{w}y_samples"] = 0
+        stats[f"hold_{w}y_effective_n"] = 0
     stats["max_underwater_days"] = None
     stats["current_underwater_days"] = None
     stats["hold_history_years"] = 0.0
@@ -156,6 +158,19 @@ def holding_period_stats(
         if start_idx.size < min_samples:
             continue
         rets = values[end_idx] / values[start_idx] - 1.0
+        # Rolling windows overlap: 1,000 daily samples of a 1-year window are
+        # not 1,000 independent observations. Count greedily non-overlapping
+        # windows so the report can disclose the effective evidence size.
+        effective_n = 0
+        next_allowed = None
+        for start in start_idx:
+            start_date = index[start]
+            if next_allowed is not None and start_date < next_allowed:
+                continue
+            effective_n += 1
+            next_allowed = start_date + pd.DateOffset(years=w)
+        stats[f"hold_{w}y_samples"] = int(start_idx.size)
+        stats[f"hold_{w}y_effective_n"] = int(effective_n)
         stats[f"hold_{w}y_win_rate"] = float((rets > 0).mean())
         stats[f"hold_{w}y_median_ann"] = float(np.median((1.0 + rets) ** (1.0 / w) - 1.0))
         stats[f"hold_{w}y_worst"] = float(rets.min())
