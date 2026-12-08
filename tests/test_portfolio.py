@@ -105,13 +105,14 @@ class RiskTextTest(unittest.TestCase):
 
 
 class RenderReviewTest(unittest.TestCase):
-    def test_nan_metrics_render_as_dash(self) -> None:
-        payload = {
+    @staticmethod
+    def build_payload(funds: list[dict] | None = None) -> dict:
+        return {
             "generated_at": "2026-12-08T10:00:00+08:00",
             "data_as_of": "",
             "requested_years": 3,
             "total_amount": 1000.0,
-            "funds": [],
+            "funds": funds or [],
             "allocation": {"stock": 0.0, "bond": 0.0, "cash": 0.0, "other": 0.0, "coverage": 0.0},
             "stock_exposure": {"top": [], "coverage": 0.0},
             "overlap": [],
@@ -133,11 +134,40 @@ class RenderReviewTest(unittest.TestCase):
             "errors": [],
             "disclaimer": "测试免责声明",
         }
+
+    @staticmethod
+    def build_fund(name: str, code: str, other: float) -> dict:
+        return {
+            "code": code,
+            "name": name,
+            "bucket": "core-index",
+            "bucket_label": "宽基",
+            "manager": "—",
+            "amount": 1000.0,
+            "weight": 1.0,
+            "ongoing_fee": 0.5,
+            "notes": [],
+            "allocation": {"stock": 1.0, "bond": 0.0, "cash": 0.0, "other": other},
+        }
+
+    def test_nan_metrics_render_as_dash(self) -> None:
+        payload = self.build_payload()
         report = portfolio.render_review(payload)
         self.assertIn("夏普 —", report)
         self.assertIn("净值数据截止：—", report)
         self.assertIn("## 需在支付宝核验", report)
         self.assertNotIn("nan", report)
+
+    def test_opaque_allocation_warning_for_etf_feeder(self) -> None:
+        payload = self.build_payload([self.build_fund("易方达沪深300ETF联接A", "110020", 94.26)])
+        report = portfolio.render_review(payload)
+        self.assertIn("“其他”占 94.3%", report)
+        self.assertIn("可能被低估", report)
+
+    def test_no_opaque_warning_for_transparent_fund(self) -> None:
+        payload = self.build_payload([self.build_fund("测试股票基金", "000001", 10.0)])
+        report = portfolio.render_review(payload)
+        self.assertNotIn("可能被低估", report)
 
 
 if __name__ == "__main__":

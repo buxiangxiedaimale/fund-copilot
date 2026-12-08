@@ -382,6 +382,19 @@ def render_review(payload: dict[str, Any]) -> str:
         lines.append("")
         lines.append("> 穿透后债券暴露超过 100%，说明组合内存在债券杠杆或债券仓位叠加。")
 
+    opaque_rows = []
+    for row in payload["funds"]:
+        other = (row.get("allocation") or {}).get("other")
+        if other is not None and np.isfinite(other) and other >= 50:
+            opaque_rows.append((row, float(other)))
+    if opaque_rows:
+        lines.append("")
+        for row, other in opaque_rows:
+            lines.append(
+                f"> {row['name']}（{row['code']}）资产配置中“其他”占 {other:.1f}%。"
+                "ETF 联接或 FOF 可能把目标基金计入其他，当前穿透股票/债券暴露可能被低估。"
+            )
+
     stock = payload.get("stock_exposure") or {}
     top = stock.get("top") or []
     if top:
